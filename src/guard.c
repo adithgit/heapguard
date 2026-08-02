@@ -9,18 +9,27 @@
 
 #define REDZONE_SIZE 16
 #define REDZONE_BYTE 0xFD
+#define POISON_BYTE 0xDD
 #define NUM_BUCKETS 4096
+#define QUARANTINE_CAPACITY 16
 
 typedef struct alloc_record {
     void *base_ptr;   /* what the real allocator gave us */
     void *user_ptr;   /* what we handed back to the caller */
     size_t user_size;
     int freed;
+    int internal;      /* allocated by libc/dynamic linker startup, not user code */
     struct alloc_record *next;
 } alloc_record;
 
+static int tracking_enabled = 0;
+
 static alloc_record *buckets[NUM_BUCKETS];
 static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static alloc_record *quarantine[QUARANTINE_CAPACITY];
+static size_t quarantine_next = 0;
+static pthread_mutex_t quarantine_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void *(*real_malloc)(size_t) = NULL;
 static void (*real_free)(void *) = NULL;
@@ -69,6 +78,7 @@ static void table_insert(void *base_ptr, void *user_ptr, size_t user_size) {
     rec->user_ptr = user_ptr;
     rec->user_size = user_size;
     rec->freed = 0;
+    rec->internal = !tracking_enabled;
 
     size_t h = hash_ptr(user_ptr);
     pthread_mutex_lock(&table_lock);
@@ -105,6 +115,75 @@ static void check_redzones(alloc_record *rec, const char *where) {
             return;
         }
     }
+}
+
+static void quarantine_release(alloc_record *rec) {
+    unsigned char *data = (unsigned char *)rec->user_ptr;
+    for (size_t i = 0; i < rec->user_size; i++) {
+        if (data[i] != POISON_BYTE) {
+            fprintf(stderr,
+                "heapguard: USE AFTER FREE detected: write to freed block %p, size %zu bytes\n",
+                rec->user_ptr, rec->user_size);
+            fflush(stderr);
+            break;
+        }
+    }
+    real_free(rec->base_ptr);
+}
+
+static void quarantine_push(alloc_record *rec) {
+    alloc_record *evicted;
+
+    pthread_mutex_lock(&quarantine_lock);
+    evicted = quarantine[quarantine_next];
+    quarantine[quarantine_next] = rec;
+    quarantine_next = (quarantine_next + 1) % QUARANTINE_CAPACITY;
+    pthread_mutex_unlock(&quarantine_lock);
+
+    if (evicted != NULL) {
+        quarantine_release(evicted);
+    }
+}
+
+static void report_leaks(void) {
+    size_t leak_count = 0;
+    size_t leak_bytes = 0;
+
+    for (size_t i = 0; i < NUM_BUCKETS; i++) {
+        alloc_record *rec = buckets[i];
+        while (rec != NULL) {
+            if (!rec->freed && !rec->internal) {
+                fprintf(stderr, "heapguard: LEAK: %p, size %zu bytes\n",
+                    rec->user_ptr, rec->user_size);
+                leak_count++;
+                leak_bytes += rec->user_size;
+            }
+            rec = rec->next;
+        }
+    }
+
+    if (leak_count > 0) {
+        fprintf(stderr, "heapguard: %zu leak(s), %zu byte(s) total\n",
+            leak_count, leak_bytes);
+    } else {
+        fprintf(stderr, "heapguard: no leaks detected\n");
+    }
+    fflush(stderr);
+}
+
+static void warm_up_libc(void) {
+    /* setvbuf allocates stdout's internal buffer immediately, unlike a
+     * lazy first fprintf/fflush. Do this now, while tracking is off, so
+     * it isn't later misreported as a leak. */
+    setvbuf(stdout, NULL, _IOFBF, BUFSIZ);
+}
+
+__attribute__((constructor))
+static void heapguard_init(void) {
+    init_real_functions();
+    warm_up_libc();
+    tracking_enabled = 1;
+    atexit(report_leaks);
 }
 
 void *malloc(size_t size) {
@@ -188,5 +267,6 @@ void free(void *ptr) {
 
     check_redzones(rec, "free");
     rec->freed = 1;
-    real_free(rec->base_ptr);
+    memset(rec->user_ptr, POISON_BYTE, rec->user_size);
+    quarantine_push(rec);
 }

@@ -1,0 +1,6 @@
+*.so
+*.o
+tests/test_overflow
+tests/test_uaf
+tests/test_double_free
+tests/test_leak
